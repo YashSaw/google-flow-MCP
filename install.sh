@@ -70,6 +70,8 @@ main() {
   mkdir -p "$HOME/.local/bin"
   ln -sf "$DEST/venv/bin/cli-anything-flow" "$HOME/.local/bin/cli-anything-flow"
   ln -sf "$DEST/venv/bin/flow-mcp" "$HOME/.local/bin/flow-mcp"
+  # updating: let a worker from an older version go, unless a chat is using it right now
+  "$DEST/venv/bin/cli-anything-flow" --json browser daemon stop </dev/null >/dev/null 2>&1 || true
 
   cat <<'EOF'
 

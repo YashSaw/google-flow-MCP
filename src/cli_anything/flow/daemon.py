@@ -1,29 +1,37 @@
-"""flow daemon: ONE long-lived connection to Chrome, shared by every CLI command, test and MCP server.
+"""flow daemon: does the work for every chat, CLI command and MCP server, up to 10 of them at the same time.
 
-Chrome asks "Allow remote debugging?" for every new connection. Each CLI command used to open its own,
-so the user had to click Allow again and again. Now a small background process holds the single
-connection and runs operations for its clients over a Unix socket (~/.flow-cli/daemon.sock; on Windows a token-protected 127.0.0.1 port):
-one Allow per Chrome session.
+    chats --(Unix socket)--> daemon --(10 slots, one Flow tab each)--> keeper --(one Allow)--> Chrome
 
-Protocol: one JSON request per connection {"op": str, "kwargs": {...}}; the daemon answers with JSON lines:
-zero or more {"progress": str}, then {"ok": true, "result": ...} or {"ok": false, "error": str, "type": str}.
-Requests run one at a time (Flow has one prompt box).
+- The Chrome connection lives in a separate process (keeper.py). Restarting this daemon never needs an Allow.
+- Each slot is a thread with its own Flow tab and Playwright connection. Different projects run in parallel.
+- Work on the SAME project runs one at a time, in order (one prompt box, and new results are recognised by
+  being new in that project), so chats can never mix up each other's files.
+- Only one daemon can run (daemon.lock). A client that can't get through waits; it never starts a second one.
+
+Protocol: one JSON request per connection {"op": str, "kwargs": {...}, "client": str}; the daemon answers with
+JSON lines: zero or more {"progress": str}, then {"ok": true, "result": ...} or {"ok": false, "error", "type"}.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
+import queue
 import signal
 import socket
-import subprocess
+import struct
 import sys
+import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 from cli_anything.flow.utils import flow_backend as BK
+from cli_anything.flow.utils import proc
 
 SOCK = Path(os.environ.get("FLOW_DAEMON_SOCK", BK.HOME / "daemon.sock"))
+LOCK = SOCK.with_suffix(".lock")
 PID = BK.HOME / "daemon.pid"
 LOG = BK.HOME / "daemon.log"
 # Windows has no reliable Unix sockets: there the daemon listens on 127.0.0.1 (random port) and every
@@ -31,25 +39,33 @@ LOG = BK.HOME / "daemon.log"
 USE_TCP = os.name == "nt" or os.environ.get("FLOW_DAEMON_TCP") == "1"
 TCP_INFO = BK.HOME / "daemon.json"
 
+MAX_SLOTS = int(os.environ.get("FLOW_MAX_TABS", "10"))
+SLOT_PREFIX = os.environ.get("FLOW_SLOT_PREFIX", "")  # set it when several copies share one keeper
+IDLE_CLOSE_S = 600  # an unused slot closes its tab after this long
+CLIENT = uuid.uuid4().hex  # this process, as the daemon knows it
 
-def _tcp_info() -> dict | None:
-    try:
-        return json.loads(TCP_INFO.read_text())
-    except Exception:
-        return None
+# Ops that work inside a project; without a project id they mean "the one this chat used last".
+PROJECT_OPS = {"list_media", "download", "generate", "clear_prompt_box", "rename_project"}
+# Ops safe to repeat if the tab died underneath them (never generation: it costs credits).
+RETRY_OPS = {"status", "list_projects", "open_project", "list_media", "inspect", "ping"}
 
 
 def _connect(timeout: float) -> socket.socket:
     if USE_TCP:
-        info = _tcp_info()
-        if not info:
-            raise OSError("daemon not running")
+        try:
+            info = json.loads(TCP_INFO.read_text())
+        except Exception:
+            raise ConnectionRefusedError("daemon not running") from None
         s = socket.create_connection(("127.0.0.1", info["port"]), timeout=timeout)
         s.sendall((json.dumps({"token": info["token"]}) + "\n").encode())
         return s
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
-    s.connect(str(SOCK))
+    try:
+        s.connect(str(SOCK))
+    except BaseException:
+        s.close()
+        raise
     return s
 
 
@@ -64,7 +80,7 @@ def _ops():
         "list_media": F.list_media,
         "download": F.download,
         "generate": F.generate,
-        "clear_prompt_box": lambda b: F._clear_prompt_box(b.page()),
+        "clear_prompt_box": F.clear_prompt_box,
         "inspect": F.inspect,
         "ping": lambda b: {"pong": True, "mode": BK.browser_mode()},
     }
@@ -84,190 +100,433 @@ def _enforce_flow_only(browser) -> None:
                            "This tool may only be used for Google Flow.")
 
 
-# ---------------------------------------------------------------- server
-def serve() -> None:
-    BK.HOME.mkdir(parents=True, exist_ok=True)
-    token = None
-    if USE_TCP:
-        import secrets
-        token = secrets.token_hex(24)
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", 0))
-        TCP_INFO.write_text(json.dumps({"port": srv.getsockname()[1], "token": token, "pid": os.getpid()}))
-        try:
-            os.chmod(TCP_INFO, 0o600)
-        except OSError:
-            pass
-    else:
-        if SOCK.exists():
-            SOCK.unlink()
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(SOCK))
-        os.chmod(SOCK, 0o600)
-    srv.listen(8)
-    PID.write_text(str(os.getpid()))
-    ops = _ops()
-    browser = None
-    relay = None
-    mode = None
+# ---------------------------------------------------------------- jobs and slots
+class Job:
+    def __init__(self, op: str, kwargs: dict, project: str | None, send, gone):
+        self.op, self.kwargs, self.project = op, kwargs, project
+        self.send, self.gone = send, gone  # answer the client / has the client hung up?
+        self.done = threading.Event()
+        self.t = time.time()
 
-    def shutdown(*_):
-        try:
-            if browser:
-                browser.close()
-        finally:
-            SOCK.unlink(missing_ok=True)
-            TCP_INFO.unlink(missing_ok=True)
-            PID.unlink(missing_ok=True)
-            sys.exit(0)
 
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
+class Slot(threading.Thread):
+    """One worker with its own Flow tab. Playwright's sync API must stay on the thread that created it."""
 
-    while True:
-        conn, _ = srv.accept()
-        with conn:
-            f = conn.makefile("rwb")
+    def __init__(self, sched: "Scheduler", n: int):
+        super().__init__(name=f"flow-slot-{n}", daemon=True)
+        self.sched, self.n = sched, n
+        self.inbox: queue.Queue = queue.Queue()
+        self.browser: BK.Browser | None = None
+        self.key = None            # (mode, profile) the browser was opened for
+        self.last_project: str | None = None
+        self.busy: Job | None = None
 
-            def send(obj):
-                f.write((json.dumps(obj, default=str) + "\n").encode())
-                f.flush()
-
+    def run(self):
+        while True:
             try:
-                if token is not None:
-                    import hmac
-                    hello = json.loads(f.readline() or b"{}")
-                    if not hmac.compare_digest(str(hello.get("token", "")), token):
-                        f.close()
-                        continue  # not our client: drop silently
-                req = json.loads(f.readline() or b"{}")
-                op, kwargs = req.get("op"), req.get("kwargs") or {}
-                if op in (None, "ping_socket"):  # liveness probe
-                    continue
-                if op == "reload":  # pick up code changes without dropping the Chrome connection
-                    import importlib
-                    from cli_anything.flow.core import options as _O, flow_ops as _F
-                    importlib.reload(_O); importlib.reload(_F)
-                    ops = _ops()
-                    send({"ok": True, "result": "reloaded"})
-                    continue
-                if op == "shutdown":
-                    send({"ok": True, "result": "bye"})
-                    shutdown()
-                if op not in ops:
-                    send({"ok": False, "error": f"unknown op {op!r}", "type": "FlowError"})
-                    continue
-                # (Re)connect once; reuse across requests. Reconnect only if Chrome went away or the mode changed.
-                cur_mode = BK.browser_mode()
-                want_profile = (BK.load_config().get("profile") or os.environ.get("FLOW_CHROME_PROFILE") or "").strip() or None
-                if relay is not None and relay.alive() and relay.profile != want_profile:
-                    # Profile changed: same Chrome connection (no new Allow), new tab in the chosen profile.
-                    if browser:
-                        browser.close()
-                    browser = None
-                    relay.set_profile(want_profile)
-                if relay is not None and not relay.alive():  # Chrome restarted: start over
-                    relay = None
-                    if browser:
-                        browser.close()
-                    browser = None
-                if browser is None or mode != cur_mode or not browser._browser or not browser._browser.is_connected():
-                    if browser:
-                        browser.close()
-                    if cur_mode == "existing":
-                        # Only the tool's own tab is visible to Playwright (see utils/tab_relay.py).
-                        if relay is None:
-                            from cli_anything.flow.utils.tab_relay import TabRelay
-                            relay = TabRelay(BK.existing_ws_url(), BK.HOME / "tab.json", profile=want_profile)
-                            relay.start_in_thread()
-                        try:
-                            relay.prepare()
-                        except Exception as e:
-                            raise BK.FlowError(str(e).replace("RuntimeError: ", "")) from None
-                        browser = BK.Browser(auto_start=False, endpoint=relay.url, scoped=True).connect()
-                    else:
-                        browser = BK.Browser(auto_start=True).connect()
-                    mode = cur_mode
-                if op == "generate":
-                    kwargs["progress"] = lambda m: send({"progress": m})
-                if op == "inspect" and kwargs.get("js") and os.environ.get("FLOW_DEBUG") != "1":
+                job = self.inbox.get(timeout=IDLE_CLOSE_S)
+            except queue.Empty:
+                if self.sched.retire(self):
+                    self.disconnect(close_tab=True)
+                    return
+                continue
+            if job is None:
+                self.disconnect(close_tab=False)
+                return
+            try:
+                self.work(job)
+            finally:
+                job.done.set()
+                self.sched.finished(self, job)
+
+    def disconnect(self, close_tab: bool):
+        try:
+            if self.browser:
+                self.browser.close()
+        except Exception:
+            pass
+        self.browser = None
+        if close_tab and self.key and self.key[0] == "existing":
+            try:
+                from cli_anything.flow import keeper
+                if keeper.running():
+                    keeper.call("close_slot", slot=f"{SLOT_PREFIX}{self.n}", timeout=20)
+            except Exception:
+                pass
+
+    def connect(self):
+        mode = BK.browser_mode()
+        profile = (BK.load_config().get("profile") or os.environ.get("FLOW_CHROME_PROFILE") or "").strip() or None
+        b = self.browser
+        if b and self.key == (mode, profile) and b._browser and b._browser.is_connected():
+            return b
+        self.disconnect(close_tab=False)
+        if mode == "existing":
+            from cli_anything.flow import keeper
+            url = keeper.call("prepare", slot=f"{SLOT_PREFIX}{self.n}", profile=profile)["url"]
+            b = BK.Browser(auto_start=False, endpoint=url, scoped=True)
+        else:
+            b = BK.Browser(auto_start=True, mark="flow-cli" if self.n == 0 else f"flow-cli-{self.n}")
+        self.browser = b
+        b.connect()
+        self.key = (mode, profile)
+        return b
+
+    def work(self, job: Job):
+        for attempt in (1, 2):
+            try:
+                b = self.connect()
+                kwargs = dict(job.kwargs)
+                if job.op == "generate":
+                    kwargs["progress"] = lambda m: job.send({"progress": m})
+                if job.op == "inspect" and kwargs.get("js") and os.environ.get("FLOW_DEBUG") != "1":
                     raise BK.FlowError("running page scripts is disabled (set FLOW_DEBUG=1 for debugging)")
-                result = ops[op](browser, **kwargs)
-                _enforce_flow_only(browser)
-                send({"ok": True, "result": result})
-            except SystemExit:
-                raise
+                if job.project and job.op in PROJECT_OPS:
+                    kwargs["project_id"] = job.project
+                result = self.sched.ops[job.op](b, **kwargs)
+                _enforce_flow_only(b)
+                job.send({"ok": True, "result": result})
+                return
             except (BK.FlowError, ValueError) as e:
-                send({"ok": False, "error": str(e), "type": type(e).__name__})
+                job.send({"ok": False, "error": str(e), "type": type(e).__name__})
+                return
             except Exception as e:
-                # A dead page/connection: drop it so the next request reconnects.
-                if "closed" in str(e).lower() or "disconnected" in str(e).lower():
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
-                    browser = None
+                text = (str(e) or type(e).__name__).splitlines()[0]
+                dead = any(w in str(e).lower() for w in ("closed", "disconnected", "crashed"))
+                if dead:
+                    self.disconnect(close_tab=False)
+                    if attempt == 1 and job.op in RETRY_OPS:
+                        continue
+                print(time.strftime("%F %T"), f"slot {self.n} {job.op} {job.project}: {traceback.format_exc()}",
+                      file=sys.stderr, flush=True)
+                job.send({"ok": False, "error": f"{type(e).__name__}: {text}", "type": "FlowError",
+                          "trace": traceback.format_exc(limit=4)})
+                return
+
+
+class Scheduler:
+    """Gives each job a slot: never two jobs on one project at once, otherwise first come, first served."""
+
+    def __init__(self, max_slots: int = MAX_SLOTS, slot_cls=Slot, ops: dict | None = None):
+        self.max_slots, self.slot_cls = max_slots, slot_cls
+        self.ops = ops if ops is not None else _ops()
+        self.lock = threading.RLock()
+        self.slots: dict[int, Slot] = {}
+        self.waiting: collections.deque[Job] = collections.deque()
+        self.active: set[str] = set()     # projects being worked on
+        self.stopping = False
+
+    def submit(self, job: Job):
+        with self.lock:
+            self.waiting.append(job)
+            self._dispatch()
+            if job in self.waiting:
+                why = (f"another job is using project {job.project}" if job.project in self.active
+                       else f"all {self.max_slots} Flow tabs are busy")
+            else:
+                why = None
+        if why:
+            job.send({"progress": f"waiting in line: {why}"})
+
+    def _pick(self, job: Job) -> Slot | None:
+        free = [s for s in self.slots.values() if s.busy is None]
+        for s in free:  # a tab that already shows this project is fastest
+            if job.project and s.last_project == job.project:
+                return s
+        if job.project and len(self.slots) < self.max_slots:
+            fresh = next((s for s in free if s.last_project is None), None)
+            if fresh:
+                return fresh
+        if free:
+            return free[0]
+        if len(self.slots) < self.max_slots:
+            n = next(i for i in range(self.max_slots) if i not in self.slots)
+            s = self.slots[n] = self.slot_cls(self, n)
+            s.start()
+            return s
+        return None
+
+    def _dispatch(self):
+        blocked = set()  # projects with an earlier job still waiting: keep their order
+        for job in list(self.waiting):
+            if job.gone():  # the chat was stopped while waiting: don't spend credits for nobody
+                self.waiting.remove(job)
+                job.done.set()
+                continue
+            if job.project and (job.project in self.active or job.project in blocked):
+                blocked.add(job.project)
+                continue
+            slot = self._pick(job)
+            if slot is None:
+                return
+            self.waiting.remove(job)
+            if job.project:
+                self.active.add(job.project)
+            slot.busy = job
+            slot.last_project = job.project
+            slot.inbox.put(job)
+
+    def finished(self, slot: Slot, job: Job):
+        with self.lock:
+            slot.busy = None
+            self.active.discard(job.project)
+            self._dispatch()
+
+    def retire(self, slot: Slot) -> bool:
+        with self.lock:
+            if slot.busy is not None or not slot.inbox.empty():
+                return False
+            self.slots.pop(slot.n, None)
+            return True
+
+    def info(self) -> dict:
+        with self.lock:
+            return {"max_tabs": self.max_slots, "open_tabs": len(self.slots), "waiting": len(self.waiting),
+                    "running": [{"tab": s.n, "op": s.busy.op, "project": s.busy.project,
+                                 "seconds": round(time.time() - s.busy.t)}
+                                for s in self.slots.values() if s.busy]}
+
+
+# ---------------------------------------------------------------- server
+def _peer(conn) -> str | None:
+    """Which process is calling (clients from before 1.1 don't say)."""
+    try:
+        if sys.platform == "darwin":
+            return f"pid{struct.unpack('i', conn.getsockopt(0, 2, 4))[0]}"          # LOCAL_PEERPID
+        if sys.platform.startswith("linux"):
+            return f"pid{struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, 17, 12))[0]}"  # SO_PEERCRED
+    except OSError:
+        pass
+    return None
+
+
+class Server:
+    def __init__(self, sched: Scheduler | None = None):
+        self.sched = sched or Scheduler()
+        self.token = None
+        self.srv = None
+        self.inode = None
+        self.projects: collections.OrderedDict[str, str] = collections.OrderedDict()  # client -> its last project
+
+    def bind(self):
+        if USE_TCP:
+            import secrets
+            self.token = secrets.token_hex(24)
+            self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.srv.bind(("127.0.0.1", 0))
+            fd = os.open(TCP_INFO, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"port": self.srv.getsockname()[1], "token": self.token, "pid": os.getpid()}, f)
+        else:
+            SOCK.unlink(missing_ok=True)
+            self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.srv.bind(str(SOCK))
+            os.chmod(SOCK, 0o600)
+            self.inode = SOCK.stat().st_ino
+        self.srv.listen(128)
+        self.srv.settimeout(2)
+
+    def _socket_lost(self) -> bool:
+        try:
+            return not USE_TCP and SOCK.stat().st_ino != self.inode
+        except OSError:
+            return True
+
+    def serve(self):
+        self.bind()
+        PID.write_text(str(os.getpid()))
+        while not self.sched.stopping:
+            try:
+                conn, _ = self.srv.accept()
+            except (TimeoutError, socket.timeout):
+                if self._socket_lost():  # an old leftover helper removed our socket file: put it back
+                    self.srv.close()
+                    self.bind()
+                continue
+            conn.settimeout(None)
+            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+
+    def cleanup(self):
+        if not self._socket_lost():
+            SOCK.unlink(missing_ok=True)
+        TCP_INFO.unlink(missing_ok=True)
+        PID.unlink(missing_ok=True)
+
+    def handle(self, conn):
+        f = conn.makefile("rwb")
+        wlock = threading.Lock()
+
+        def send(obj):
+            try:
+                with wlock:
+                    f.write((json.dumps(obj, default=str) + "\n").encode())
+                    f.flush()
+            except (OSError, ValueError):
+                pass  # the client hung up
+
+        def gone():
+            try:
+                conn.setblocking(False)
                 try:
-                    send({"ok": False, "error": f"{type(e).__name__}: {str(e).splitlines()[0]}",
-                          "type": "FlowError", "trace": traceback.format_exc(limit=4)})
-                except Exception:
+                    return conn.recv(1, socket.MSG_PEEK) == b""
+                finally:
+                    conn.setblocking(True)
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+
+        try:
+            if self.token is not None:
+                import hmac
+                hello = json.loads(f.readline() or b"{}")
+                if not hmac.compare_digest(str(hello.get("token", "")), self.token):
+                    return
+            req = json.loads(f.readline() or b"{}")
+            op, kwargs = req.get("op"), req.get("kwargs") or {}
+            if op in (None, "ping_socket"):  # liveness probe
+                return
+            if op == "reload":  # pick up code changes in the Flow steps
+                import importlib
+                from cli_anything.flow.core import options as _O, flow_ops as _F
+                importlib.reload(_O)
+                importlib.reload(_F)
+                self.sched.ops = _ops()
+                send({"ok": True, "result": "reloaded"})
+                return
+            if op == "queue":
+                send({"ok": True, "result": self.sched.info()})
+                return
+            if op == "shutdown":
+                info = self.sched.info()
+                if info["running"] and not kwargs.get("force"):
+                    send({"ok": False, "type": "FlowError", "error":
+                          f"{len(info['running'])} chat(s) are using Flow right now, so it was not stopped. "
+                          "Wait for them, or use --force."})
+                    return
+                self.sched.stopping = True
+                self.cleanup()
+                send({"ok": True, "result": "bye"})
+                os._exit(0)
+            if op not in self.sched.ops:
+                send({"ok": False, "error": f"unknown op {op!r}", "type": "FlowError"})
+                return
+            client = req.get("client") or _peer(conn)
+            project = kwargs.get("project_id")
+            if project:
+                from cli_anything.flow.core import options as O
+                project = O.parse_project_id(project) or project
+            elif op in PROJECT_OPS:
+                project = self.projects.get(client)
+                if not project:
+                    raise BK.FlowError("no project given. Pass project=<id or link> (each chat works in its own "
+                                       "project; see flow_list_projects or flow_new_project).")
+            if project and client:
+                self.projects[client] = project
+                self.projects.move_to_end(client)
+                while len(self.projects) > 500:
+                    self.projects.popitem(last=False)
+            job = Job(op, kwargs, project, send, gone)
+            self.sched.submit(job)
+            job.done.wait()
+        except (BK.FlowError, ValueError) as e:
+            send({"ok": False, "error": str(e), "type": type(e).__name__})
+        except Exception as e:
+            send({"ok": False, "error": f"{type(e).__name__}: {e}", "type": "FlowError"})
+        finally:
+            for x in (f, conn):
+                try:
+                    x.close()
+                except OSError:
                     pass
+
+
+def serve() -> None:
+    import playwright.sync_api  # noqa: F401  (fail here, before taking over, if the environment is wrong)
+    BK.HOME.mkdir(parents=True, exist_ok=True)
+    lock = proc.try_lock(LOCK)
+    if lock is None:
+        return  # one daemon only
+    server = Server()
+
+    def bye(*_):
+        server.cleanup()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    server.serve()
 
 
 # ---------------------------------------------------------------- client
 def running() -> bool:
-    if not USE_TCP and not SOCK.exists():
-        return False
-    try:
+    """True while a daemon lives, however busy it is (its lock is held)."""
+    if proc.is_locked(LOCK):
+        return True
+    try:  # a daemon from before 1.1 has no lock
         with _connect(1) as s:
-            if USE_TCP:  # make sure a live daemon (not a stale port) answers
+            if USE_TCP:
                 s.sendall(b'{"op": "ping_socket"}\n')
         return True
     except OSError:
         return False
 
 
-def start(wait_s: float = 10) -> dict:
+def start(wait_s: float = 20) -> dict:
     if running():
         return {"status": "already_running", "socket": str(SOCK)}
-    BK.HOME.mkdir(parents=True, exist_ok=True)
-    log = open(LOG, "ab")
-    if os.name == "nt":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        p = subprocess.Popen([sys.executable, "-m", "cli_anything.flow.daemon"], stdout=log, stderr=log,
-                             stdin=subprocess.DEVNULL, creationflags=flags)
-    else:
-        p = subprocess.Popen([sys.executable, "-m", "cli_anything.flow.daemon"], stdout=log, stderr=log,
-                             stdin=subprocess.DEVNULL, start_new_session=True)
+    pid = proc.spawn("cli_anything.flow.daemon", LOG)
     deadline = time.time() + wait_s
     while time.time() < deadline:
-        if running():
-            return {"status": "started", "pid": p.pid, "socket": str(SOCK)}
-        time.sleep(0.1)
+        try:
+            _connect(1).close()
+            return {"status": "started", "pid": pid, "socket": str(SOCK)}
+        except OSError:
+            time.sleep(0.1)
     raise BK.FlowError(f"flow daemon did not start; see {LOG}")
 
 
-def stop() -> dict:
+def stop(force: bool = False) -> dict:
+    """Stop the worker. The Chrome connection stays, so starting again needs no Allow."""
     if not running():
         return {"status": "not_running"}
     try:
-        call("shutdown")
+        call("shutdown", force=force)
+    except BK.FlowError as e:
+        if "using Flow right now" in str(e):
+            raise
     except Exception:
         pass
+    for _ in range(50):
+        if not proc.is_locked(LOCK):
+            break
+        time.sleep(0.1)
     return {"status": "stopped"}
 
 
 _ERRORS = {"NotSignedIn": BK.NotSignedIn, "HumanCheck": BK.HumanCheck, "ValueError": ValueError}
 
 
-def call(op: str, progress=None, timeout: float = 3600, **kwargs):
+def _open(wait_s: float = 30) -> socket.socket:
+    """Connect to the daemon, starting it if there is none. A busy moment means wait, not start another."""
+    deadline = time.time() + wait_s
+    while True:
+        try:
+            return _connect(10)
+        except OSError:
+            if time.time() > deadline:
+                raise BK.FlowError(f"the flow daemon is not answering; see {LOG}") from None
+            if not proc.is_locked(LOCK):
+                start()
+            time.sleep(0.2)
+
+
+def call(op: str, progress=None, timeout: float = 7200, **kwargs):
     """Run an operation in the daemon (starting it if needed). Raises FlowError/ValueError like the direct call."""
-    if op != "shutdown" and not running():
-        start()
-    with _connect(timeout) as s:
+    with _open() as s:
         s.settimeout(timeout)
         f = s.makefile("rwb")
-        f.write((json.dumps({"op": op, "kwargs": kwargs}) + "\n").encode())
+        f.write((json.dumps({"op": op, "kwargs": kwargs, "client": CLIENT}) + "\n").encode())
         f.flush()
         while True:
             line = f.readline()

@@ -1,7 +1,7 @@
 """flow-mcp: MCP server exposing Google Flow to Claude (stdio).
 
-One long-lived Playwright connection to the Flow Chrome, owned by a single worker thread (Playwright's
-sync API can't run on the asyncio loop). Tools return JSON-able dicts; errors come back as {"error": ...}.
+Every call goes to the shared flow daemon (daemon.py), so many chats can work at once over one Chrome
+connection. Tools return JSON-able dicts; errors come back as {"error": ...}.
 """
 from __future__ import annotations
 
@@ -39,20 +39,9 @@ mcp = FastMCP(
     ),
 )
 
-_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="flow-pw")
-_browser: BK.Browser | None = None
-
-
-def _b() -> BK.Browser:
-    global _browser
-    if _browser is None:
-        _browser = BK.Browser(auto_start=True)
-    try:
-        return _browser.connect()
-    except Exception:
-        _browser.close()
-        _browser = BK.Browser(auto_start=True)
-        return _browser.connect()
+# Several calls of one chat may run side by side; the daemon keeps calls on the same project in order.
+_pool = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="flow-mcp")
+_current: dict = {"id": None, "title": None}  # THIS chat's project (never another chat's)
 
 
 async def _run(fn, *a, **kw):
@@ -73,16 +62,24 @@ async def _run(fn, *a, **kw):
 
 
 def _project_default(pid):
-    return pid or S.current_project_id(S.load_session())
+    pid = pid or _current["id"]
+    if not pid:
+        raise BK.FlowError("no project given and this chat hasn't opened one yet. Pass project=<id or link>, or call "
+                           "flow_open_project / flow_new_project first.")
+    return pid
 
 
 def _remember(pid, title=None, **hist):
-    s = S.load_session()
     if pid:
-        S.set_project(s, pid, title or (s.get("project") or {}).get("title"))
-    if hist:
-        S.record(s, **hist)
-    S.save_session(s)
+        if pid != _current["id"] or title:
+            _current.update(id=pid, title=title)
+
+    def change(s):
+        if pid:
+            S.set_project(s, pid, title or _current["title"])
+        if hist:
+            S.record(s, **hist)
+    S.update(change)
 
 
 @mcp.tool()
@@ -98,12 +95,13 @@ async def flow_status() -> dict:
     """Is the Flow Chrome running, is it signed in, which project is open/current."""
     def go():
         mode = BK.browser_mode()
-        info = {"mode": mode, "current_project": S.load_session().get("project")}
+        info = {"mode": mode, "current_project": dict(_current) if _current["id"] else None}
         if mode == "dedicated" and not BK.cdp_alive():
             info["browser_running"] = False
             return info
         info["browser_running"] = True
         info.update(D.ops.status())
+        info["queue"] = D.call("queue")
         return info
     r = await _run(go)
     if isinstance(r, dict) and ("error" in r or r.get("signed_in") is False):
@@ -176,8 +174,7 @@ async def flow_download(indexes: list[int], out_dir: str, quality: str | None = 
     """Download tiles by index (0 = newest) into out_dir via Flow's Download button. Returns paths and sizes."""
     def go():
         pid = _project_default(project)
-        return [D.ops.download(index=i, out_path=out_dir, quality=quality, project_id=pid if k == 0 else None)
-                for k, i in enumerate(indexes)]
+        return [D.ops.download(index=i, out_path=out_dir, quality=quality, project_id=pid) for i in indexes]
     return await _run(go)
 
 
@@ -207,7 +204,7 @@ async def flow_generate_image(
     dry_run: bool = False,
 ) -> dict:
     """Generate image(s) with Flow's /image command.
-    model: nano-banana-3 | nano-banana-2.1 | nano-banana-2-lite | nano-banana-pro (or a Flow label).
+    model: nano-banana-3 | nano-banana-2.1 | nano-banana-2-lite (or a Flow label).
     aspect: 16:9, 9:16, 1:1, 4:5, 3:4, 2:3, 3:2, 4:3, 5:4, 21:9, 4:1, 8:1, 1:4, 1:8. outputs: 1-4.
     reference_images: local image paths uploaded as ingredients. assets: existing project media names.
     download_dir: save finished images there. dry_run: fill the prompt box and report credits, don't generate."""

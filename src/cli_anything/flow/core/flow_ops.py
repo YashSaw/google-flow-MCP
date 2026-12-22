@@ -5,11 +5,14 @@ aria-labels, which are far steadier than CSS classes. Every wait is bounded and 
 """
 from __future__ import annotations
 
+import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from cli_anything.flow.core import options as O
 from cli_anything.flow.utils.flow_backend import FLOW_URL, FlowError, HumanCheck, NotSignedIn
+from cli_anything.flow.utils.proc import try_lock
 
 PROMPT_BOX = "flow-prompt-box"
 EDITOR = "flow-prompt-box .ProseMirror"
@@ -82,15 +85,40 @@ def ensure_signed_in(page) -> None:
         )
 
 
+# Buttons that only close a tour or announcement. Never "Accept"/"Agree"/"Continue": those are the user's to click.
+_SKIP_LABELS = ("Skip", "Skip tour", "Got it", "Not now", "Maybe later", "No thanks", "Dismiss", "Close")
+_HOME_READY = 'a[href*="/project/"], flow-home-page, button:has-text("Create with Google Flow")'
+
+
+def dismiss_popups(page) -> list[str]:
+    """Close Flow's walkthroughs and what's-new boxes ("1 / 3 Welcome to the new Flow homepage ... Next Skip")."""
+    closed = []
+    for _ in range(4):
+        label = page.evaluate(
+            """(labels) => {
+                 const boxes = [...document.querySelectorAll('[role=dialog],[role=alertdialog],flow-home-walkthrough,[class*=walkthrough]')]
+                   .filter(d => d.getClientRects().length || d.querySelector('button')?.getClientRects().length);
+                 for (const want of labels) for (const box of boxes) for (const b of box.querySelectorAll('button')) {
+                   const names = [b.innerText, b.getAttribute('aria-label')].map(x => (x || '').trim().toLowerCase());
+                   if (b.getClientRects().length && names.includes(want.toLowerCase())) { b.click(); return want; } }
+                 return null; }""", list(_SKIP_LABELS))
+        if not label:
+            break
+        closed.append(label)
+        page.wait_for_timeout(500)
+    return closed
+
+
 def goto_home(b) -> object:
     page = b.page()
     if not page.url.rstrip("/") == FLOW_URL.rstrip("/"):
         page.goto(FLOW_URL, wait_until="domcontentloaded")
     try:
-        page.wait_for_selector('a[href^="/project/"], button:has-text("Create with Google Flow")', timeout=25000)
+        page.wait_for_selector(_HOME_READY, state="attached", timeout=25000)
     except Exception:
         pass
     ensure_signed_in(page)
+    dismiss_popups(page)
     return page
 
 
@@ -129,9 +157,14 @@ def inspect(b, js: str | None = None) -> dict:
 
 def list_projects(b, limit: int = 50) -> list[dict]:
     page = goto_home(b)
-    page.wait_for_selector('a[href^="/project/"]', timeout=20000)
+    deadline = time.time() + 20
+    while not page.locator('a[href*="/project/"]').count():
+        if time.time() > deadline:
+            return []  # an account with no projects yet
+        dismiss_popups(page)
+        page.wait_for_timeout(500)
     rows = page.evaluate(
-        """() => [...document.querySelectorAll('a[href^="/project/"]')].map(a => ({
+        """() => [...document.querySelectorAll('a[href*="/project/"]')].map(a => ({
               href: a.getAttribute('href'),
               title: (a.innerText || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()
            }))"""
@@ -142,7 +175,7 @@ def list_projects(b, limit: int = 50) -> list[dict]:
         if pid and pid not in seen:
             seen.add(pid)
             title = r["title"].removeprefix("Open project:").strip()
-            out.append({"id": pid, "title": title, "url": FLOW_URL.rstrip("/") + r["href"]})
+            out.append({"id": pid, "title": title, "url": f"{FLOW_URL}project/{pid}"})
     return out[:limit]
 
 
@@ -156,6 +189,7 @@ def open_project(b, project_id: str) -> dict:
     ensure_signed_in(page)
     try:
         page.wait_for_selector(PROMPT_BOX, timeout=30000)
+        dismiss_popups(page)
     except Exception:
         raise FlowError(f"project {pid} did not load (no prompt box). Check the id, or open it in Flow.")
     return {"id": pid, "title": page.title().replace("Google Flow - ", ""), "url": page.url}
@@ -163,10 +197,19 @@ def open_project(b, project_id: str) -> dict:
 
 def new_project(b) -> dict:
     page = goto_home(b)
-    btn = page.get_by_text("New project", exact=True)
-    if not btn.count():
-        raise FlowError("could not find Flow's 'New project' button on the home page")
-    btn.first.click()
+    btn = page.get_by_text(re.compile(r"^\s*(add\s*)?(new|create|start a new) project\s*$", re.I)).or_(
+        page.locator('button[aria-label*="new project" i], a[aria-label*="new project" i]'))
+    deadline = time.time() + 30  # the page draws its buttons after it loads
+    while True:
+        dismiss_popups(page)
+        shown = [btn.nth(i) for i in range(btn.count()) if btn.nth(i).is_visible()]
+        if shown:
+            break
+        if time.time() > deadline:
+            raise FlowError("could not find Flow's 'New project' button on the home page within 30 s "
+                            "(Flow may have changed its page again: run `inspect`)")
+        page.wait_for_timeout(500)
+    shown[0].click()
     page.wait_for_url("**/project/**", timeout=30000)
     pid = O.parse_project_id(page.url)
     # A new project can open on a first-run walkthrough over the chat page; load the project page itself.
@@ -174,6 +217,7 @@ def new_project(b) -> dict:
         page.wait_for_selector(PROMPT_BOX, state="attached", timeout=15000)
     except Exception:
         pass
+    dismiss_popups(page)
     _esc(page, 2)
     if not page.locator(PROMPT_BOX).count() or "/chat/" in page.url:
         page.goto(f"{FLOW_URL}project/{pid}", wait_until="domcontentloaded")
@@ -266,16 +310,18 @@ def _tile(page, index: int | None = None, key: str | None = None):
         if index is None or index >= len(tiles):
             raise FlowError(f"no media tile #{index} (project has {len(tiles)})")
         key = tiles[index]["key"]
-    _scan_tiles(page, stop_key=key)
-    if key.startswith("http"):
-        # Locate by the tile's own media URL: the virtual grid recycles slots, so a position (nth) can
-        # point at a different item after any scroll.
-        loc = page.locator(TILE).filter(has=page.locator(f'img[src="{key}"], video[src="{key}"]'))
-        if loc.count():
-            return loc.first
-    for i, t in enumerate(page.evaluate(_TILES_JS)):
-        if _tile_key(t) == key:
-            return page.locator(TILE).nth(i)
+    for attempt in range(3):  # the grid redraws while it scrolls, so a tile can slip away: look again
+        _scan_tiles(page, stop_key=key)
+        page.wait_for_timeout(300 * attempt)
+        if key.startswith("http"):
+            # Locate by the tile's own media URL: the virtual grid recycles slots, so a position (nth) can
+            # point at a different item after any scroll.
+            loc = page.locator(TILE).filter(has=page.locator(f'img[src="{key}"], video[src="{key}"]'))
+            if loc.count():
+                return loc.first
+        for i, t in enumerate(page.evaluate(_TILES_JS)):
+            if _tile_key(t) == key:
+                return page.locator(TILE).nth(i)
     raise FlowError(f"could not bring tile #{index} on screen")
 
 
@@ -290,12 +336,34 @@ def _unique(path: Path) -> Path:
     raise FlowError(f"too many files named like {path.name}")
 
 
+@contextmanager
+def _saving_to(page, cdp, folder: Path):
+    """Point Chrome's downloads at `folder` until our download has begun.
+
+    Chrome keeps this setting per PROFILE, not per tab: two tabs setting it at once would swap files. So only
+    one download starts at a time (across chats and copies of the tool), and the setting is put back right away."""
+    lock_path = Path.home() / ".flow-cli" / "download.lock"
+    deadline = time.time() + 900
+    while (lock := try_lock(lock_path)) is None:
+        if time.time() > deadline:
+            raise FlowError("other downloads kept Flow busy for 15 minutes; try again")
+        page.wait_for_timeout(100)
+    try:
+        cdp.send("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(folder)})
+        yield
+    finally:
+        try:
+            cdp.send("Page.setDownloadBehavior", {"behavior": "default"})
+        except Exception:
+            pass
+        lock.close()
+
+
 def download(b, index: int | None = None, out_path: str | Path = ".", quality: str | None = None,
              project_id: str | None = None, key: str | None = None) -> dict:
     """Download tile #index (0 = newest) through Flow's own Download button.
 
-    Only this tool's tab is told where to save (Page.setDownloadBehavior); the user's other tabs keep
-    Chrome's normal downloads. The file lands in a private temp folder and is then moved to out_path."""
+    Chrome is told where to save only for the moment our download starts (see _saving_to). The file lands in a private temp folder and is then moved to out_path."""
     import shutil
     import tempfile
     if project_id:
@@ -315,35 +383,43 @@ def download(b, index: int | None = None, out_path: str | Path = ".", quality: s
         raise FlowError(f"tile #{index} has no Download button (is it still generating?)")
     out_path = Path(out_path).expanduser()
     tmp = Path(tempfile.mkdtemp(prefix="flow-dl-"))
+    begun: list[dict] = []  # Chrome tells only OUR tab about downloads OUR tab starts
     cdp = page.context.new_cdp_session(page)
-    cdp.send("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(tmp)})
+    cdp.on("Page.downloadWillBegin", lambda e: begun.append(e))
+    cdp.send("Page.enable")
+    got = None
     try:
-        try:
-            btn.click(timeout=3000)
-        except Exception:  # hidden until hover, or covered by the prompt box: click it directly
-            btn.dispatch_event("click")
-        page.wait_for_timeout(700)
-        items = _overlay(page).locator('[role="menuitem"]')
-        if items.count():  # some media open a size menu first
-            pick = None
-            if quality:
-                m = items.filter(has_text=quality)
-                pick = m.first if m.count() else None
-            (pick or items.first).click()
-        deadline = time.time() + 180
-        got = None
-        while time.time() < deadline:
-            done = [f for f in tmp.iterdir() if not f.name.endswith(".crdownload") and f.stat().st_size > 0]
-            busy = [f for f in tmp.iterdir() if f.name.endswith(".crdownload")]
-            if done and not busy:
-                got = done[0]
+        with _saving_to(page, cdp, tmp):
+            try:
+                btn.click(timeout=3000)
+            except Exception:  # hidden until hover, or covered by the prompt box: click it directly
+                btn.dispatch_event("click")
+            page.wait_for_timeout(700)
+            items = _overlay(page).locator('[role="menuitem"]')
+            if not begun and items.count():  # some media open a size menu first
+                pick = None
+                if quality:
+                    m = items.filter(has_text=quality)
+                    pick = m.first if m.count() else None
+                (pick or items.first).click()
+            deadline = time.time() + 180
+            while time.time() < deadline and not (begun and any(tmp.iterdir())):
+                page.wait_for_timeout(100)
+        while begun and time.time() < deadline:
+            files = list(tmp.iterdir())
+            done = [f for f in files if not f.name.endswith(".crdownload") and f.stat().st_size > 0]
+            if done and len(done) == len(files):
+                want = begun[0].get("suggestedFilename")
+                got = next((f for f in done if f.name == want), done[0] if len(done) == 1 else None)
                 break
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(200)
         if not got:
-            raise FlowError(f"download of tile #{index} did not arrive within 180 s")
+            raise FlowError(f"download of {f'tile #{index}' if index is not None else 'the result'} did not arrive within 180 s")
+        for f in tmp.iterdir():  # something the user downloaded in that same moment: give it back to them
+            if f != got:
+                shutil.move(str(f), _unique(Path.home() / "Downloads" / f.name))
     finally:
         try:
-            cdp.send("Page.setDownloadBehavior", {"behavior": "default"})
             cdp.detach()
         except Exception:
             pass
@@ -390,7 +466,35 @@ def _clear_prompt_box(page) -> None:
     page.keyboard.press("Backspace")
 
 
+def clear_prompt_box(b, project_id: str | None = None) -> dict:
+    if project_id:
+        open_project(b, project_id)
+    _clear_prompt_box(b.page())
+    return {"cleared": True}
+
+
 def _choose_command(page, kind: str) -> None:
+    """Pick image / video (ingredients) / animate (frames).
+
+    Flow (Dec 23 2026) dropped the "/" command menu: the mode now lives in the settings panel
+    (Image | Video toggle, then Frames | Ingredients for video). Fall back to the old "/" menu
+    only if the panel has no such toggle."""
+    ov = _open_settings(page)
+    mode = ov.locator('[role="radio"]').filter(has_text="Image")
+    if mode.count():
+        _set_radio(ov, "Image" if kind == "image" else "Video", "mode")
+        page.wait_for_timeout(500)
+        if kind != "image":
+            _set_radio(_overlay(page), "Frames" if kind == "animate" else "Ingredients", "video input")
+            page.wait_for_timeout(400)
+        _esc(page)
+        page.wait_for_timeout(300)
+        return
+    _esc(page)
+    _choose_command_slash(page, kind)
+
+
+def _choose_command_slash(page, kind: str) -> None:
     cmd = O.COMMANDS[kind]
     ed = page.locator(EDITOR).first
     ed.click()
@@ -524,7 +628,8 @@ def add_ingredient(page, kind: str, path: str | None = None, asset: str | None =
     """Attach a still to the prompt: a project asset by name, or a local file (uploaded once, then picked).
 
     In Flow (Dec 2026) 'Upload media' only adds the file to the project; it must then be picked from
-    the same menu. A local file whose name is already in the project is reused, not uploaded again."""
+    the same menu. The uploaded name carries a
+    fingerprint of the picture: the same picture is reused, an edited one with the same file name is not."""
     if slot:  # /animate: "Start" or "End" frame slot
         def opener():
             btn = page.locator(f"{PROMPT_BOX} flow-ingredient-bar .frame-trigger button").filter(has_text=slot).first
@@ -549,7 +654,8 @@ def add_ingredient(page, kind: str, path: str | None = None, asset: str | None =
     p = Path(path).expanduser()
     if not p.exists():
         raise FlowError(f"file not found: {p}")
-    if _pick_asset(page, opener, p.name):  # already uploaded earlier
+    name = O.upload_name(p)
+    if _pick_asset(page, opener, name):  # this very picture was uploaded earlier
         _esc(page)
         return
     opener()
@@ -557,7 +663,11 @@ def add_ingredient(page, kind: str, path: str | None = None, asset: str | None =
     up.wait_for(state="visible", timeout=8000)
     with page.expect_file_chooser(timeout=10000) as fc:
         up.click()
-    fc.value.set_files(str(p))
+    import shutil
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="flow-up-"))
+    shutil.copyfile(p, tmp / name)
+    fc.value.set_files(str(tmp / name))
     page.wait_for_timeout(1500)
     _esc(page)
     # Wait until Flow has finished processing the upload (its tile shows the image), or picking it is a no-op.
@@ -567,12 +677,14 @@ def add_ingredient(page, kind: str, path: str | None = None, asset: str | None =
             """(name) => [...document.querySelectorAll('flow-grid-tile-container')].some(t =>
                    (t.getAttribute('aria-label') || '') === name &&
                    [...t.querySelectorAll('img')].some(i => i.complete && i.naturalWidth > 0) &&
-                   !/\\d+%|uploading|processing/i.test(t.innerText || ''))""", p.name)
+                   !/\\d+%|uploading|processing/i.test(t.innerText || ''))""", name)
         if ready:
             break
         page.wait_for_timeout(1000)
     page.wait_for_timeout(1500)
-    if not _pick_asset(page, opener, p.name, timeout_s=90):
+    picked = _pick_asset(page, opener, name, timeout_s=90)
+    shutil.rmtree(tmp, ignore_errors=True)
+    if not picked:
         raise FlowError(f"uploaded {p.name} but it never appeared in Flow's media picker")
     _esc(page)
 

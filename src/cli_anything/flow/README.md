@@ -39,7 +39,7 @@ See `skills/SKILL.md` for every command and MCP tool. Quick examples:
 cli-anything-flow project list
 cli-anything-flow project open <id-or-link>
 cli-anything-flow video "prompt" -i still.jpg --aspect 9:16 --resolution 720p --seconds 7 -o out/
-cli-anything-flow image "prompt" --model nano-banana-pro -n 2 -o out/
+cli-anything-flow image "prompt" --model nano-banana-3 -n 2 -o out/
 cli-anything-flow media list && cli-anything-flow media download 0 -o out/
 ```
 
@@ -57,4 +57,5 @@ FLOW_E2E_SPEND=1 ...                                                         # a
 ## Limits
 - Flow UI changes can break selectors; failures name what was missing. Update `core/flow_ops.py`.
 - Human checks are never solved by the tool: it stops and asks.
-- One generation at a time per Flow window (the MCP server serializes calls).
+- 10 projects at once, one job at a time per project; more wait in line (`FLOW_MAX_TABS`).
+- `keeper.py` holds the one Chrome connection; `daemon.py` does the work and can restart without a new Allow.

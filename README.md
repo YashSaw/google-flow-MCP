@@ -8,6 +8,7 @@ Lets Claude use **Google Flow** (https://flow.google.com) for you. Claude can:
 - animate between a start and end frame
 - upload your stills
 - download results into the folder you choose
+- do it from up to **10 chats at the same time**, with one Allow click for all of them
 
 It works without screenshots, so it's far faster than letting Claude click around Chrome. Works on
 **macOS and Windows**, in Claude Code and the Claude desktop app.
@@ -75,9 +76,10 @@ restarts.
 - **Google Flow only, enforced in code.** The tool can only open `https://flow.google.com`. Any attempt to
   go to another website or open another tab is refused before it reaches Chrome. If its tab ever leaves
   Flow, it's sent back.
-- **Your other tabs are untouched.** The tool works in one background Flow tab of its own. It can't see,
-  read or click your other tabs (email, banking, work tools), and it doesn't change their theme or your
-  normal downloads.
+- **Your other tabs are untouched.** The tool works in background Flow tabs of its own. It can't see,
+  read or click your other tabs (email, banking, work tools), and it doesn't change their theme. For the
+  second or two in which one of its own downloads starts, Chrome's save folder for that profile points at
+  the tool; anything you download in that moment is moved to your Downloads folder.
 - **No passwords, no robot checks.** It never types passwords. If Flow shows an "are you a robot" check,
   it stops and asks you to solve it.
 - **The Chrome switch is local and opt-in.** Only programs on your own computer can connect, never the
@@ -90,6 +92,7 @@ restarts.
 - "Chrome is not accepting tool connections": Chrome was restarted. Tick the switch again, retry, and
   click Allow.
 - "Not signed in": sign in to Google in Chrome, then retry.
+- Update to a newer version: run the installer again.
 - A step fails naming a button it couldn't find: Google changed Flow's page. Please open an issue.
 
 ## Uninstall
@@ -97,10 +100,10 @@ restarts.
 - **Windows:** `irm https://raw.githubusercontent.com/YashSaw/google-flow-MCP/main/uninstall.ps1 | iex`
 
 ## How it works
-A small MCP server (Python) drives one Google Flow tab in your Chrome through Chrome's own remote-debugging
-switch, using Playwright. A relay between them shows the automation only that one tab and refuses
-anything outside flow.google.com. All Claude chats share one connection, so Chrome asks to Allow only once
-per session. The code is in `src/`, and the skill Claude reads is `skill/SKILL.md`.
+A small MCP server (Python) drives up to 10 Google Flow tabs in your Chrome through Chrome's own remote-debugging
+switch, using Playwright. A relay between them shows each chat only its own tab and refuses
+anything outside flow.google.com. One small process keeps the Chrome connection for all chats, so Chrome
+asks to Allow only once per session, even if the rest of the tool restarts. The code is in `src/`, and the skill Claude reads is `skill/SKILL.md`.
 
 Not affiliated with Google. "Google Flow" is a Google product; this is an independent tool that uses it
 through your own signed-in browser.

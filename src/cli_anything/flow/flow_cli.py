@@ -9,6 +9,7 @@ import click
 
 from cli_anything.flow import __version__
 from cli_anything.flow import daemon as D
+from cli_anything.flow import keeper as K
 from cli_anything.flow.core import options as O
 from cli_anything.flow.core import session as S
 from cli_anything.flow.utils import flow_backend as BK
@@ -88,11 +89,36 @@ def browser_stop(ctx):
 
 
 @browser.command("daemon")
-@click.argument("action", type=click.Choice(["start", "stop", "status"]))
+@click.argument("action", type=click.Choice(["start", "stop", "restart", "status"]))
+@click.option("--force", is_flag=True, help="stop even while chats are using Flow")
 @click.pass_obj
-def browser_daemon(ctx, action):
-    """The background process that holds the one Chrome connection (one Allow per Chrome session)."""
-    r = {"start": D.start, "stop": D.stop, "status": lambda: {"running": D.running(), "socket": str(D.SOCK)}}[action]()
+def browser_daemon(ctx, action, force):
+    """The background worker all chats share. Restarting it needs no new Allow click."""
+    def status():
+        r = {"running": D.running(), "socket": str(D.SOCK)}
+        if r["running"]:
+            r.update(D.call("queue"))
+        r["chrome_connection"] = K.call("status") if K.running() else {"connected": False}
+        return r
+
+    def restart():
+        D.stop(force)
+        return D.start()
+
+    def go():
+        return {"start": D.start, "stop": lambda: D.stop(force), "restart": restart, "status": status}[action]()
+    r = run(ctx, go)
+    emit(ctx, r, json.dumps(r))
+
+
+@browser.command("disconnect")
+@click.pass_obj
+def browser_disconnect(ctx):
+    """Give up the Chrome connection completely (the next use asks for Allow again)."""
+    def go():
+        D.stop()
+        return K.stop()
+    r = run(ctx, go)
     emit(ctx, r, json.dumps(r))
 
 
@@ -213,7 +239,7 @@ def media_download(ctx, indexes, out, quality, project_id):
         res = []
         pid = _project(ctx, project_id)
         for k, idx in enumerate(indexes):
-            res.append(D.ops.download(index=idx, out_path=out, quality=quality, project_id=pid if k == 0 else None))
+            res.append(D.ops.download(index=idx, out_path=out, quality=quality, project_id=pid))
         return res
     rows = run(ctx, go)
     emit(ctx, rows, "\n".join(f"#{r['index']} -> {r['path']} ({r['bytes']:,} bytes)" for r in rows))
@@ -223,7 +249,7 @@ def media_download(ctx, indexes, out, quality, project_id):
 def _gen_options(f):
     opts = [
         click.option("--project", "project_id", help="Project id/link (default: current)."),
-        click.option("--model", help="Alias or Flow label, e.g. nano-banana-pro, omni-flash, veo-3.1-lite."),
+        click.option("--model", help="Alias or Flow label, e.g. nano-banana-3, omni-flash, veo-3.1-lite."),
         click.option("--aspect", help="e.g. 9:16, 16:9, 1:1 (image has more)."),
         click.option("-n", "--outputs", type=int, help="x1-x4."),
         click.option("--max-credits", type=int, help="Refuse if Flow says it would cost more."),

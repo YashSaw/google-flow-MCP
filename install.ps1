@@ -85,6 +85,9 @@ function Install-GoogleFlowMcp {
         [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $bin).TrimStart(';'), 'User')
     }
 
+    # updating: let a worker from an older version go, unless a chat is using it right now
+    & (Join-Path $bin 'cli-anything-flow.exe') --json browser daemon stop 2>$null | Out-Null
+
     Write-Host @'
 
 ==========================================================================

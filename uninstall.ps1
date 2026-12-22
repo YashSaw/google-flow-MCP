@@ -5,7 +5,10 @@ function Uninstall-GoogleFlowMcp {
     $Dest = Join-Path $env:USERPROFILE '.google-flow-mcp'
     $vpy  = Join-Path $Dest 'venv\Scripts\python.exe'
     $cli  = Join-Path $Dest 'venv\Scripts\cli-anything-flow.exe'
-    if (Test-Path $cli) { & $cli --json browser daemon stop 2>$null | Out-Null }
+    if (Test-Path $cli) {
+        & $cli --json browser daemon stop --force 2>$null | Out-Null
+        & $cli --json browser disconnect 2>$null | Out-Null
+    }
     if (Get-Command claude -ErrorAction SilentlyContinue) { & claude mcp remove --scope user google-flow 2>$null | Out-Null }
     if ((Test-Path $vpy) -and (Test-Path (Join-Path $Dest 'register.py'))) { & $vpy (Join-Path $Dest 'register.py') remove }
     $bin = Join-Path $Dest 'venv\Scripts'

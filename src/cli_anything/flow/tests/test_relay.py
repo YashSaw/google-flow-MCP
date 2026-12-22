@@ -230,3 +230,31 @@ def test_missing_profile_gives_clear_error(tmp_path):
     r.start_in_thread(timeout=10)
     with pytest.raises(RuntimeError, match="'Work' is not open.*Personal, Studio"):
         r.prepare()
+
+
+def test_whole_browser_session_is_played_by_the_relay(relay):
+    """Playwright's new_cdp_session (used for downloads) asks for one: it must work, and stay locked to our tab."""
+    r, chrome = relay
+
+    async def go():
+        ws, sid, _ = await _session(r.url)
+        root = (await _ask(ws, {"id": 40, "method": "Target.attachToBrowserTarget"}))["result"]["sessionId"]
+        ours = await _ask(ws, {"id": 41, "sessionId": root, "method": "Target.attachToTarget",
+                               "params": {"targetId": OUR, "flatten": True}})
+        other = await _ask(ws, {"id": 42, "sessionId": root, "method": "Target.attachToTarget",
+                                "params": {"targetId": OTHER, "flatten": True}})
+        nav = await _ask(ws, {"id": 43, "sessionId": root, "method": "Target.createTarget",
+                              "params": {"url": "https://example.com/"}})
+        dl = await _ask(ws, {"id": 44, "sessionId": root, "method": "Browser.setDownloadBehavior", "params": {}})
+        ver = await _ask(ws, {"id": 45, "sessionId": root, "method": "Browser.getVersion"})
+        page = await _ask(ws, {"id": 46, "sessionId": sid, "method": "Target.attachToTarget", "params": {"targetId": OTHER}})
+        gone = await _ask(ws, {"id": 47, "method": "Target.detachFromTarget", "params": {"sessionId": root}})
+        await ws.close()
+        return root, ours, other, nav, dl, ver, page, gone
+
+    root, ours, other, nav, dl, ver, page, gone = asyncio.run(go())
+    assert ours["result"]["sessionId"] and ours["sessionId"] == root
+    assert "error" in other and "error" in nav and "error" in page
+    assert "error" not in dl and "error" not in gone and ver["sessionId"] == root
+    sent = json.dumps(chrome.received)
+    assert "attachToBrowserTarget" not in sent and "setDownloadBehavior" not in sent and OTHER not in sent and root not in sent

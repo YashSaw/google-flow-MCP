@@ -2,7 +2,7 @@ from setuptools import setup, find_namespace_packages
 
 setup(
     name="cli-anything-flow",
-    version="1.0.0",
+    version="1.1.0",
     description="CLI and MCP server for Google Flow (flow.google.com): image/video generation without screenshots",
     packages=find_namespace_packages(include=["cli_anything.*"]),
     package_data={"cli_anything.flow": ["skills/*.md", "README.md"]},

@@ -250,12 +250,14 @@ def existing_ws_url() -> str:
 class Browser:
     """A Playwright connection to Chrome (dedicated Flow profile, or the user's own Chrome in 'existing' mode)."""
 
-    def __init__(self, auto_start: bool = True, endpoint: str | None = None, scoped: bool = False):
+    def __init__(self, auto_start: bool = True, endpoint: str | None = None, scoped: bool = False,
+                 mark: str = "flow-cli"):
         """endpoint: connect here instead of discovering Chrome (the daemon passes its tab relay).
         scoped: the endpoint shows only the tool's own tab (no browser-wide settings needed)."""
         self.auto_start = auto_start
         self.endpoint = endpoint
         self.scoped = scoped
+        self.mark = mark  # window.name of our own tab (dedicated mode: one per slot)
         self._pw = None
         self._browser = None
         self._page = None
@@ -325,7 +327,7 @@ class Browser:
         # Our own tab, marked with window.name, so the user's tabs are never touched.
         for p in self.context.pages:
             try:
-                if "flow.google.com" in p.url and p.evaluate("window.name") == "flow-cli":
+                if "flow.google.com" in p.url and p.evaluate("window.name") == self.mark:
                     self._page = p
                     break
             except Exception:
@@ -333,7 +335,7 @@ class Browser:
         else:
             self._page = self.context.new_page()
             self._page.goto(FLOW_URL, wait_until="domcontentloaded")
-            self._page.evaluate("window.name = 'flow-cli'")
+            self._page.evaluate("n => { window.name = n; }", self.mark)
         self._page.set_default_timeout(30000)
         return self._page
 

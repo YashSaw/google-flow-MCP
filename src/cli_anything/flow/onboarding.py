@@ -8,8 +8,8 @@ What it does
 - Lets Claude use Google Flow (https://flow.google.com) for you: create projects, generate images and
   videos, upload start frames, wait for results and download them into the folder you choose. No
   screenshots, so it is far faster than letting Claude click around Chrome.
-- It uses YOUR normal Chrome, where you are already signed in to Google. It opens one Flow tab of its own
-  (in the background) and works only there.
+- It uses YOUR normal Chrome, where you are already signed in to Google. It opens Flow tabs of its own
+  (in the background, one per chat, up to 10 at the same time) and works only there.
 
 One-time setup, and again after every Chrome restart
 1. In Chrome, paste this into the address bar and press Enter:  chrome://inspect/#remote-debugging
@@ -24,7 +24,8 @@ Is it safe?
   website or open another tab is refused in the tool's code before it reaches Chrome, and if its tab ever
   leaves Flow it is sent straight back. This is enforced in code, not just a promise.
 - It never sees or touches your other tabs (email, banking, work tools, ...): no reading, no clicking, no
-  theme or download changes. Your other downloads go to your normal Downloads folder as usual.
+  theme changes. For the second or two in which one of its own downloads starts, Chrome's save folder for that
+  profile points at the tool; anything you download in that moment is moved to your Downloads folder.
 - It never types passwords and never solves "are you a robot" checks; if Flow shows one, it stops and asks
   you to solve it.
 - The Chrome switch only allows programs on THIS computer to connect (not the internet), and Chrome asks

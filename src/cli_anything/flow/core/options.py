@@ -11,8 +11,8 @@ IMAGE_MODELS = {
     "nano-banana-3": "Nano Banana 3",
     "nano-banana-2.1": "Nano Banana 2.1",
     "nano-banana-2-lite": "Nano Banana 2 Lite",
-    "nano-banana-pro": "Nano Banana Pro",
 }
+RETIRED_MODELS = {"nano-banana-pro": "nano-banana-3"}  # Flow stopped offering it on Dec 22 2026
 VIDEO_MODELS = {
     "omni-flash": "Omni 1.2 Flash",
     "veo-3.1-lite": "Veo 3.1 - Lite",
@@ -40,6 +40,8 @@ def resolve_model(kind: str, model: str | None) -> str | None:
     key = model.strip().lower().replace(" ", "-")
     if key in table:
         return table[key]
+    if key in RETIRED_MODELS:
+        raise ValueError(f"Google Flow no longer offers {model!r}. Use {RETIRED_MODELS[key]!r} instead.")
     for label in table.values():
         if model.strip().lower() == label.lower():
             return label
@@ -146,3 +148,11 @@ def validate_generate(kind: str, prompt: str, model=None, aspect=None, resolutio
     return {"model": resolve_model(media, model), "aspect": validate_aspect(media, aspect),
             "resolution": validate_resolution(resolution), "seconds": validate_seconds(seconds),
             "outputs": validate_outputs(outputs)}
+
+
+def upload_name(path) -> str:
+    """Name a local picture gets in Flow: its own name plus a fingerprint of its contents."""
+    import hashlib
+    from pathlib import Path
+    p = Path(path)
+    return f"{p.stem[:60]}-{hashlib.sha256(p.read_bytes()).hexdigest()[:8]}{p.suffix.lower()}"

@@ -11,7 +11,7 @@ from cli_anything.flow.core import session as S
 
 # ---------------------------------------------------------------- options
 @pytest.mark.parametrize("alias,label", [
-    ("nano-banana-pro", "Nano Banana Pro"), ("Nano Banana 3", "Nano Banana 3"), ("nano banana 2.1", "Nano Banana 2.1"),
+    ("Nano Banana 3", "Nano Banana 3"), ("nano banana 2.1", "Nano Banana 2.1"),
 ])
 def test_image_model_aliases(alias, label):
     assert O.resolve_model("image", alias) == label
@@ -213,3 +213,17 @@ def test_validate_generate():
                 dict(kind="gif", prompt="p"), dict(kind="video", prompt="  ")]:
         with pytest.raises(ValueError):
             O.validate_generate(**bad)
+
+
+def test_retired_model_says_what_to_use():
+    with pytest.raises(ValueError, match="nano-banana-3"):
+        O.resolve_model("image", "Nano Banana Pro")
+
+
+def test_upload_name_follows_the_picture_not_the_file_name(tmp_path):
+    p = tmp_path / "D3.jpg"
+    p.write_bytes(b"old picture")
+    a = O.upload_name(p)
+    assert a == O.upload_name(p) and a.startswith("D3-") and a.endswith(".jpg")
+    p.write_bytes(b"fixed picture")
+    assert O.upload_name(p) != a

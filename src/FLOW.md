@@ -10,10 +10,11 @@
 | Flow UI | Selector | Harness |
 |---|---|---|
 | Home project cards | `a[href^="/project/"]` | `project list/open` |
+| Tours, what's-new boxes | dialog buttons "Skip", "Got it", ... | closed automatically |
 | New project | text "New project" | `project new` |
 | Project title | `input[aria-label="Editable text"]` | `--title` |
 | Prompt editor | `flow-prompt-box .ProseMirror` | prompt text (insert_text) |
-| `/` menu | overlay text `/image`, `/video`, `/animate` | direct commands (skip Flow's agent) |
+| Mode | settings panel radios Image/Video, then Frames/Ingredients (before Dec 23 2026: the `/` menu) | image / video / animate |
 | Settings | `button[aria-label="Settings trigger"]` | model, aspect, resolution, length, outputs, credit readout |
 | Model | `button[aria-label="Select model family"]` → `[role=menuitem]` | `--model` |
 | Image aspect | `button[aria-label^="Aspect ratio"]` → menu | `--aspect` (14 ratios) |

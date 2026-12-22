@@ -78,3 +78,14 @@ def record(data: dict, kind: str, **fields) -> dict:
     entry.update(fields)
     data.setdefault("history", []).append(entry)
     return entry
+
+
+def update(fn, path: Path | str | None = None) -> dict:
+    """Read-change-write under one lock, so chats working at the same time don't lose each other's entries."""
+    from cli_anything.flow.utils.proc import file_lock
+    p = Path(path or SESSION_PATH)
+    with file_lock(p.with_suffix(".lock")):
+        data = load_session(p)
+        fn(data)
+        save_session(data, p)
+    return data
