@@ -301,22 +301,26 @@ def download(b, index: int | None = None, out_path: str | Path = ".", quality: s
     if project_id:
         open_project(b, project_id)
     page = b.page()
-    t = _tile(page, index, key)
+    # Hold the tile element itself: on hover Flow swaps the tile's picture for a playing video, so a
+    # locator that finds the tile by its picture would lose it mid-step.
+    t = _tile(page, index, key).element_handle(timeout=10000)
     t.evaluate("el => el.scrollIntoView({block: 'center'})")  # keep it clear of the floating prompt box
     page.wait_for_timeout(300)
     try:
         t.hover(timeout=5000)
     except Exception:
         pass  # covered; the Download button is still clickable directly below
-    btn = t.locator('button[aria-label="Download"]').first
+    btn = t.query_selector('button[aria-label="Download"]')
+    if btn is None:
+        raise FlowError(f"tile #{index} has no Download button (is it still generating?)")
     out_path = Path(out_path).expanduser()
     tmp = Path(tempfile.mkdtemp(prefix="flow-dl-"))
     cdp = page.context.new_cdp_session(page)
     cdp.send("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(tmp)})
     try:
         try:
-            btn.click(timeout=5000)
-        except Exception:  # covered (e.g. by the prompt box at the bottom of the grid)
+            btn.click(timeout=3000)
+        except Exception:  # hidden until hover, or covered by the prompt box: click it directly
             btn.dispatch_event("click")
         page.wait_for_timeout(700)
         items = _overlay(page).locator('[role="menuitem"]')

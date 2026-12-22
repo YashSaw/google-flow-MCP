@@ -159,6 +159,13 @@ def serve() -> None:
                     continue
                 # (Re)connect once; reuse across requests. Reconnect only if Chrome went away or the mode changed.
                 cur_mode = BK.browser_mode()
+                want_profile = (BK.load_config().get("profile") or os.environ.get("FLOW_CHROME_PROFILE") or "").strip() or None
+                if relay is not None and relay.alive() and relay.profile != want_profile:
+                    # Profile changed: same Chrome connection (no new Allow), new tab in the chosen profile.
+                    if browser:
+                        browser.close()
+                    browser = None
+                    relay.set_profile(want_profile)
                 if relay is not None and not relay.alive():  # Chrome restarted: start over
                     relay = None
                     if browser:
@@ -171,8 +178,12 @@ def serve() -> None:
                         # Only the tool's own tab is visible to Playwright (see utils/tab_relay.py).
                         if relay is None:
                             from cli_anything.flow.utils.tab_relay import TabRelay
-                            relay = TabRelay(BK.existing_ws_url(), BK.HOME / "tab.json")
+                            relay = TabRelay(BK.existing_ws_url(), BK.HOME / "tab.json", profile=want_profile)
                             relay.start_in_thread()
+                        try:
+                            relay.prepare()
+                        except Exception as e:
+                            raise BK.FlowError(str(e).replace("RuntimeError: ", "")) from None
                         browser = BK.Browser(auto_start=False, endpoint=relay.url, scoped=True).connect()
                     else:
                         browser = BK.Browser(auto_start=True).connect()

@@ -37,9 +37,11 @@ def url_allowed(url: str) -> bool:
 
 
 class TabRelay:
-    def __init__(self, upstream_url: str, state_file: Path):
+    def __init__(self, upstream_url: str, state_file: Path, profile: str | None = None):
         self.upstream_url = upstream_url
         self.state_file = state_file
+        self.profile = (profile or "").strip() or None  # Chrome profile name to work in (None = Chrome's default)
+        self.context: str | None = None             # that profile's browserContextId
         self.loop: asyncio.AbstractEventLoop | None = None
         self.port: int | None = None
         self.up = None
@@ -104,22 +106,87 @@ class TabRelay:
             raise RuntimeError(f"{method}: {res['error']}")
         return res.get("result", {})
 
-    async def _ensure_tab(self) -> dict:
-        """Reuse the tool's tab if it still exists, else open a new background Flow tab."""
-        infos = (await self._call("Target.getTargets")).get("targetInfos", [])
-        by_id = {t["targetId"]: t for t in infos}
-        saved = None
+    def prepare(self) -> dict:
+        """Find or open the tool's Flow tab now (from the daemon thread), so problems such as a closed
+        profile come back as a clear error instead of a hung connection."""
+        return asyncio.run_coroutine_threadsafe(self._ensure_tab(), self.loop).result(120)
+
+    def set_profile(self, profile: str | None) -> None:
+        """Switch to another Chrome profile: close the tool's old tab; the next client gets a new one."""
+        async def go():
+            for t in list(self.targets):
+                try:
+                    await self._call("Target.closeTarget", {"targetId": t})
+                except Exception:
+                    pass
+            self.targets = set()
+        asyncio.run_coroutine_threadsafe(go(), self.loop).result(30)
+        self.profile = (profile or "").strip() or None
+        self.context = None
+
+    async def _profile_name(self, ctx: str) -> str:
+        """Display name of the Chrome profile behind a browser context, read from Chrome's own settings page
+        in a short-lived background tab (no website is opened, no user tab is touched)."""
+        tid = (await self._call("Target.createTarget", {"url": "chrome://settings/manageProfile",
+                                                       "browserContextId": ctx, "background": True}))["targetId"]
         try:
-            saved = json.loads(self.state_file.read_text()).get("targetId")
+            sid = (await self._call("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
+            js = """(() => { const walk = n => { if (!n) return null;
+                       if (n.tagName === 'INPUT' && n.value) return n.value;
+                       if (n.shadowRoot) { const r = walk(n.shadowRoot); if (r) return r; }
+                       for (const c of n.children || []) { const r = walk(c); if (r) return r; } return null; };
+                     return walk(document.documentElement); })()"""
+            for _ in range(20):
+                r = await self._call("Runtime.evaluate", {"expression": js, "returnByValue": True}, sid)
+                name = (r.get("result") or {}).get("value")
+                if name:
+                    return name
+                await asyncio.sleep(0.25)
+            return ""
+        finally:
+            await self._call("Target.closeTarget", {"targetId": tid})
+
+    async def _find_profile(self) -> str:
+        """browserContextId of the chosen profile. Chrome's target list is used only for its profile ids;
+        tab addresses and titles in it are discarded unread."""
+        infos = (await self._call("Target.getTargets")).get("targetInfos", [])
+        ctxs = list(dict.fromkeys(t.get("browserContextId") for t in infos if t.get("type") == "page"))
+        del infos
+        seen = []
+        for ctx in ctxs:
+            name = await self._profile_name(ctx)
+            seen.append(name)
+            if name.strip().lower() == self.profile.lower():
+                return ctx
+        raise RuntimeError(
+            f"The Chrome profile '{self.profile}' is not open. Open a Chrome window with that profile "
+            f"(profile menu at the top right of Chrome), then retry. Open profiles: {', '.join(n for n in seen if n) or 'none found'}.")
+
+    async def _ensure_tab(self) -> dict:
+        """Reuse the tool's tab if it still exists (asking Chrome about that tab only), else open a new
+        background Flow tab, in the chosen profile if one is set."""
+        state = {}
+        try:
+            state = json.loads(self.state_file.read_text())
         except Exception:
             pass
-        if saved in by_id and by_id[saved]["type"] == "page":
-            info = by_id[saved]
-        else:
-            tid = (await self._call("Target.createTarget", {"url": FLOW_URL, "background": True}))["targetId"]
+        info = None
+        if state.get("targetId") and state.get("profile") == self.profile:
+            try:
+                info = (await self._call("Target.getTargetInfo", {"targetId": state["targetId"]}))["targetInfo"]
+                if info.get("type") != "page":
+                    info = None
+            except Exception:
+                info = None  # closed
+        if info is None:
+            params = {"url": FLOW_URL, "background": True}
+            if self.profile:
+                params["browserContextId"] = await self._find_profile()
+            tid = (await self._call("Target.createTarget", params))["targetId"]
             info = (await self._call("Target.getTargetInfo", {"targetId": tid}))["targetInfo"]
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(json.dumps({"targetId": tid}))
+            self.state_file.write_text(json.dumps({"targetId": tid, "profile": self.profile}))
+        self.context = info.get("browserContextId")
         self.targets = {info["targetId"]}
         return info
 
@@ -250,7 +317,8 @@ class TabRelay:
             if not url_allowed(params.get("url", "")):
                 await self._reply(mid, error="blocked: this tool may only open Google Flow (https://flow.google.com)")
                 return
-            res = await self._call("Target.createTarget", {**params, "background": True})
+            extra = {"browserContextId": self.context} if self.profile and self.context else {}
+            res = await self._call("Target.createTarget", {**params, **extra, "background": True})
             self.targets.add(res["targetId"])
             await self._reply(mid, res)
             await self._attach_for_client(res["targetId"])

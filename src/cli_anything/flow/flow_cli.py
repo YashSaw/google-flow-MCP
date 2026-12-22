@@ -98,11 +98,15 @@ def browser_daemon(ctx, action):
 
 @browser.command("use")
 @click.argument("mode", type=click.Choice(["existing", "dedicated"]))
+@click.option("--profile", default=None, help="existing mode: Chrome profile name to work in (e.g. 'Work'); "
+              "'' = Chrome's default")
 @click.pass_obj
-def browser_use(ctx, mode):
+def browser_use(ctx, mode, profile):
     """existing = your everyday Chrome (already signed in); dedicated = separate Flow Chrome profile."""
     cfg = BK.load_config()
     cfg["mode"] = mode
+    if profile is not None:
+        cfg["profile"] = profile.strip() or None
     if not ctx.dry_run:
         BK.save_config(cfg)
     hint = ("In Chrome open chrome://inspect/#remote-debugging and tick 'Allow remote debugging for this "

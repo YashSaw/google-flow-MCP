@@ -112,15 +112,23 @@ async def flow_status() -> dict:
 
 
 @mcp.tool()
-async def flow_use_browser(mode: str) -> dict:
+async def flow_use_browser(mode: str = "existing", profile: str | None = None) -> dict:
     """'existing' = the user's everyday Chrome (signed in; they must tick 'Allow remote debugging' at
-    chrome://inspect/#remote-debugging themselves); 'dedicated' = separate Flow Chrome profile."""
+    chrome://inspect/#remote-debugging themselves); 'dedicated' = separate Flow Chrome profile.
+    profile (existing mode): the Chrome profile NAME to work in, exactly as Chrome shows it (e.g. 'Work');
+    "" = Chrome's default. Only set it when the user asks; it is remembered. Switching profile needs no new
+    Allow click; that profile must have a Chrome window open."""
     if mode not in ("existing", "dedicated"):
         return {"error": "mode must be 'existing' or 'dedicated'"}
-    global _browser
-    cfg = BK.load_config(); cfg["mode"] = mode; BK.save_config(cfg)
-    D.stop()  # the next call restarts it in the new mode
-    return {"mode": mode}
+    cfg = BK.load_config()
+    restart = cfg.get("mode", "existing") != mode
+    cfg["mode"] = mode
+    if profile is not None:
+        cfg["profile"] = profile.strip() or None
+    BK.save_config(cfg)
+    if restart:
+        D.stop()  # the next call restarts it in the new mode
+    return {"mode": mode, "profile": cfg.get("profile")}
 
 
 @mcp.tool()

@@ -164,3 +164,69 @@ def test_browser_wide_commands_never_reach_chrome(relay):
     assert not sent & {"Browser.setDownloadBehavior", "Target.setDiscoverTargets", "Browser.close"}
     assert "error" in other                                    # the user's tab can't be scripted
     assert not any(m.get("sessionId") == "S-" + OTHER for m in chrome.received)
+
+
+class TwoProfileChrome(FakeChrome):
+    """Two open profiles: 'Personal' (ctx A) and 'Studio' (ctx B)."""
+    NAMES = {"CTX-A": "Personal", "CTX-B": "Studio"}
+
+    async def _main(self):
+        made = {}
+
+        async def handler(ws):
+            async for raw in ws:
+                m = json.loads(raw)
+                self.received.append(m)
+                meth, mid, p = m.get("method"), m.get("id"), m.get("params", {})
+                res = {}
+                if meth == "Target.getTargets":
+                    res = {"targetInfos": [{"targetId": "T1", "type": "page", "url": "https://mail.example/", "browserContextId": "CTX-A"},
+                                           {"targetId": "T2", "type": "page", "url": "https://bank.example/", "browserContextId": "CTX-B"}]}
+                elif meth == "Target.createTarget":
+                    tid = f"N{len(made)}"
+                    made[tid] = (p.get("url"), p.get("browserContextId"))
+                    res = {"targetId": tid}
+                elif meth == "Target.getTargetInfo":
+                    url, ctx = made.get(p["targetId"], ("", ""))
+                    res = {"targetInfo": {"targetId": p["targetId"], "type": "page", "url": url, "browserContextId": ctx}}
+                elif meth == "Target.attachToTarget":
+                    res = {"sessionId": "S-" + p["targetId"]}
+                elif meth == "Runtime.evaluate":
+                    tid = m["sessionId"][2:]
+                    res = {"result": {"type": "string", "value": self.NAMES[made[tid][1]]}}
+                reply = {"id": mid, "result": res}
+                if "sessionId" in m:
+                    reply["sessionId"] = m["sessionId"]
+                await ws.send(json.dumps(reply))
+
+        self.made = made
+        async with websockets.serve(handler, "127.0.0.1", 0) as srv:
+            self.port = srv.sockets[0].getsockname()[1]
+            self.ready.set()
+            await asyncio.Future()
+
+
+def test_opens_flow_tab_in_chosen_profile(tmp_path):
+    chrome = TwoProfileChrome()
+    chrome.start()
+    r = TabRelay(f"ws://127.0.0.1:{chrome.port}", tmp_path / "tab.json", profile="studio")
+    r.start_in_thread(timeout=10)
+    info = r.prepare()
+    assert info["browserContextId"] == "CTX-B" and info["url"].startswith("https://flow.google.com")
+    # the user's tabs were never attached to or scripted
+    assert not any(m.get("sessionId") in ("S-T1", "S-T2") for m in chrome.received)
+    assert not any(m.get("method") == "Target.attachToTarget" and m["params"]["targetId"] in ("T1", "T2")
+                   for m in chrome.received)
+    # second time: reuses the same tab, asks Chrome only about that tab
+    before = len(chrome.received)
+    assert r.prepare()["targetId"] == info["targetId"]
+    assert [m["method"] for m in chrome.received[before:]] == ["Target.getTargetInfo"]
+
+
+def test_missing_profile_gives_clear_error(tmp_path):
+    chrome = TwoProfileChrome()
+    chrome.start()
+    r = TabRelay(f"ws://127.0.0.1:{chrome.port}", tmp_path / "tab.json", profile="Work")
+    r.start_in_thread(timeout=10)
+    with pytest.raises(RuntimeError, match="'Work' is not open.*Personal, Studio"):
+        r.prepare()

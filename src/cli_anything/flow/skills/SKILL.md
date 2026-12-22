@@ -32,6 +32,10 @@ explain it briefly in your own words. Cover these points:
 5. **Credits:** generating spends Flow credits. Quote the cost first (`dry_run`) and respect any limit
    (`max_credits`).
 
+**Several Chrome profiles?** When the user wants Flow in a specific profile, call
+`flow_use_browser(profile="<name as Chrome shows it>")`. That profile needs an open Chrome window. If it
+isn't open, the error lists the profiles that are.
+
 Don't repeat the full explanation in later turns. Just say "click Allow in Chrome" when a reconnect is needed.
 
 ## MCP tools (server `google-flow`)
@@ -46,7 +50,8 @@ Don't repeat the full explanation in later turns. Just say "click Allow in Chrom
 | `flow_generate_video` | `/video`: model, aspect 16:9/9:16, resolution, seconds, outputs, reference_images |
 | `flow_animate` | `/animate`: start_frame (+ end_frame), local path or project asset name |
 | `flow_options` | model aliases and limits |
-| `flow_use_browser` / `flow_browser_start` | switch to a separate Flow-only Chrome profile (rarely needed) |
+| `flow_use_browser(profile="Name")` | pin the tool to one Chrome profile by its name (remembered; no new Allow). `profile=""` = Chrome's default |
+| `flow_use_browser(mode="dedicated")` / `flow_browser_start` | switch to a separate Flow-only Chrome window (rarely needed) |
 
 Every generate tool takes `dry_run` (fill the prompt box and report `settings.credits` without generating),
 `max_credits` (refuse if Flow's own price is higher), `wait` (default true) and `download_dir`.
